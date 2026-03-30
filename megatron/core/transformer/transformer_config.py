@@ -1,6 +1,5 @@
-# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
-import logging
 import warnings
 from dataclasses import dataclass, field
 from typing import Callable, List, Literal, Optional, Tuple, Union
@@ -12,9 +11,7 @@ from megatron.core.enums import Fp4Recipe, Fp8Recipe
 from megatron.core.quantization.quant_config import RecipeConfig
 from megatron.core.transformer.enums import AttnBackend, CudaGraphScope
 from megatron.core.transformer.pipeline_parallel_layer_layout import PipelineParallelLayerLayout
-from megatron.core.utils import experimental_api
 
-from .._rank_utils import log_single_rank
 from ..fusions.fused_bias_geglu import quick_gelu
 from ..model_parallel_config import ModelParallelConfig
 from ..utils import (
@@ -25,8 +22,6 @@ from ..utils import (
     scaled_init_method_normal,
 )
 
-logger = logging.getLogger(__name__)
-
 try:
     from packaging.version import Version as PkgVersion
 
@@ -36,7 +31,6 @@ except ImportError:
 
 
 @dataclass
-@experimental_api
 class TransformerConfig(ModelParallelConfig):
     """Configuration object for megatron-core transformers.
 
@@ -176,7 +170,7 @@ class TransformerConfig(ModelParallelConfig):
     gated_linear_unit: bool = False
     """Use a gated linear unit for the first linear layer in the MLP."""
 
-    activation_func: Callable[[torch.Tensor], torch.Tensor] = F.gelu
+    activation_func: Callable = F.gelu
     """Activation function to use for the non-linearity in the MLP."""
 
     activation_func_fp8_input_store: bool = False
@@ -278,9 +272,6 @@ class TransformerConfig(ModelParallelConfig):
     ####################
     # linear attention
     ####################
-    linear_attention_type: Optional[str] = None
-    """Type of linear attention to use.
-    Deprecated. Use experimental_attention_variant instead."""
     linear_attention_freq: Optional[Union[int, List[int]]] = None
     """Frequency between LA (linear attention) layers 
     and SDPA (scaled dot-product attention) layers.
@@ -386,10 +377,6 @@ class TransformerConfig(ModelParallelConfig):
     fused_single_qkv_rope: bool = False
     """If set, avoid splitting QKV before ROPE forward and avoid concatenating ROPE dgrads."""
 
-    use_transformer_engine_op_fuser: bool = False
-    """If True, submodules may use Transformer Engine's operation fuser
-    API to enable advanced fusions."""
-
     ####################
     # activation recomputation
     ####################
@@ -423,8 +410,7 @@ class TransformerConfig(ModelParallelConfig):
 
     recompute_modules: Optional[List[str]] = None
     """The submodules to recompute.
-    choices: "core_attn", "moe_act", "layernorm", "mla_up_proj", "mlp", "moe",
-             "shared_experts", "mhc".
+    choices: "core_attn", "moe_act", "layernorm", "mla_up_proj", "mlp", "moe", "shared_experts".
     default: ["core_attn"].
     "core_attn": recompute the core attention part of the transformer layer.
     "moe_act": recompute the MoE MLP activation function.
@@ -433,10 +419,7 @@ class TransformerConfig(ModelParallelConfig):
     "mlp": recompute the dense MLP submodule.
     "moe": recompute the MoE layer.
     "shared_experts": recompute the shared experts in the MoE layer.
-    "mhc": recompute HyperConnection intermediate activations via
-            CheckpointWithoutOutput + CheckpointManager. Requires
-            enable_hyper_connections=True. Cannot be used with "mlp".
-    "moe_act", "layernorm", "mla_up_proj", and "mhc" use output-discarding checkpointing,
+    "moe_act", "layernorm", and "mla_up_proj" use output-discarding checkpointing,
     "core_attn", "mlp", "moe", and "shared_experts" use normal checkpointing.
     """
 
@@ -561,7 +544,7 @@ class TransformerConfig(ModelParallelConfig):
     in the hidden_states gradient."""
 
     moe_shared_expert_gate: bool = False
-    """Enable gate for shared expert. Only effective when
+    """Enable gate for shared expert. Only effective when 
     moe-shared-expert-intermediate-size is set."""
 
     moe_shared_expert_overlap: bool = False
@@ -663,18 +646,6 @@ class TransformerConfig(ModelParallelConfig):
     """[Experimental] Force load balancing with random logits for MoE router, supports naive topk 
     and group-limited topk. This is an experimental feature and only for benchmark."""
 
-    moe_router_force_biased: Optional[float] = None
-    """[Experimental] Apply random expert bias in normal distribution with specified std
-    to router logits. Shared seed across all ranks ensures identical bias.
-    If positive, generates new random bias each forward pass.
-    If negative, generates bias once per layer and reuses it (abs value is std).
-    This is an experimental feature for benchmarking purposes."""
-
-    log_overload_factor: bool = False
-    """If True, log MoE router overload factors: avg_overload_factor, max_overload_factor
-    (load imbalance across EP ranks), and max_cum_overload_factor (peak cumulative tokens
-    ratio for forward/backward memory analysis)."""
-
     moe_grouped_gemm: bool = False
     """When there are multiple experts per rank, compress multiple local (potentially small) gemms
     in a single kernel launch to improve the utilization and performance by leveraging the Grouped
@@ -725,12 +696,6 @@ class TransformerConfig(ModelParallelConfig):
     the expert capacity length, effective only after the moe_expert_capacity_factor is set. The
     default setting is False."""
 
-    moe_pad_experts_for_cuda_graph_inference: bool = False
-    """moe_pad_experts_for_cuda_graph_inference (bool): If True, the router will switch to dropping
-    and padding during decode time which does not have a D2H sync. The capacity factor is set to the
-    max that an expert could see during inference so no tokens are actually dropped. The default
-    setting is False."""
-
     moe_token_drop_policy: Literal['probs', 'position'] = "probs"
     """The policy to drop tokens. Can be either "probs" or "position". If "probs", the tokens with
     the lowest probabilities will be dropped. If "position", tokens at the end of each batch will
@@ -760,18 +725,6 @@ class TransformerConfig(ModelParallelConfig):
     moe_hybridep_num_sms: int = 16
     """Number of SMs to use for HybridEP. In pure NVL scenarios,
     16 SMs can generally achieve good bandwidth."""
-
-    moe_mlp_glu_interleave_size: Optional[int] = None
-    """When set, GLU activations in the MoE grouped MLP layer will use a
-    block interleaved format. Instead of interpreting the input tensor
-    as a concatenation of gates and linear units, it will be
-    interpreted as alternating blocks of gates and linear units.
-    This data format is experimental and primarily intended to enable
-    advanced fused kernels."""
-
-    moe_expert_rank_capacity_factor: Optional[float] = None
-    """moe_expert_rank_capacity_factor (float): The capacity factor for each expert, None means no token
-    will be dropped. The default is None."""
 
     ##################
     # Context Parallel
@@ -838,35 +791,6 @@ class TransformerConfig(ModelParallelConfig):
     to enable whole iteration CUDA graph. All other values enable layerwise CUDA graph."""
 
     ####################
-    # Hyper-Connection Configuration
-    ####################
-    enable_hyper_connections: bool = False
-    """Enable mHC residual connections."""
-
-    num_residual_streams: int = 4
-    """Number of residual streams (n in paper)."""
-
-    mhc_sinkhorn_iterations: int = 20
-    """Number of Sinkhorn-Knopp iterations for doubly stochastic projection."""
-
-    mhc_init_gating_factor: float = 0.01
-    """Initial value of Gating Factor (alpha in paper)."""
-
-    mhc_recompute_layer_num: Optional[int] = None
-    """Number of layers per MHC recompute block.
-    
-    When set, every `mhc_recompute_layer_num` layers form a recompute block. The last layer
-    in each recompute block (i.e., layer_number % mhc_recompute_layer_num == 0 or the final
-    layer in the transformer block) will:
-    - NOT checkpoint its final MLP BDA
-    - Register the unified recompute hook on its MLP BDA output
-    - A new CheckpointManager is created for subsequent layers
-    
-    If None, all layers in the transformer block share a single recompute block.
-
-    Must be a positive integer when set."""
-
-    ####################
     # miscellaneous
     ####################
     clone_scatter_output_in_embedding: bool = True
@@ -905,9 +829,6 @@ class TransformerConfig(ModelParallelConfig):
     """What type of symmetric all reduce to use. The default is None
     which is no use of symmetric memory.
     """
-
-    nccl_all_reduce_for_prefill: bool = False
-    """If True, use NCCL all-reduce kernels when symmetric all-reduce is enabled."""
 
     use_inference_optimized_layers: bool = False
     """If True, use inference optimized transformer layers during inference."""
@@ -962,9 +883,6 @@ class TransformerConfig(ModelParallelConfig):
     """Transformer implementation to use.
     Options are 'transformer_engine' for Transformer Engine and 'local' for MCore."""
 
-    fallback_to_eager_attn: bool = False
-    """Whether to fallback to eager attention in TE implementation.
-    Suggested for when desired features are not available in TE implementation."""
     #####################################
     # Fine-grained Activation Offloading
     #####################################
@@ -987,6 +905,10 @@ class TransformerConfig(ModelParallelConfig):
     """
     min_offloaded_tensor_size: int = 1024 * 1024
     """The minimum size of the tensor to be offloaded."""
+    
+    moe_expert_rank_capacity_factor: Optional[float] = None
+    """moe_expert_rank_capacity_factor (float): The capacity factor for each expert, None means no token
+    will be dropped. The default is None."""
 
     moe_paged_stash: bool = False
     """If True, enable paged stash for MoE expert activations."""
@@ -1016,20 +938,6 @@ class TransformerConfig(ModelParallelConfig):
         details.
         """
         super().__post_init__()
-
-        # When fp32 residual connections are enabled, pipeline parallel communication must
-        # use fp32 to match the dtype of the residual stream between pipeline stages.
-        if self.fp32_residual_connection and self.pipeline_dtype is not None:
-            if self.pipeline_dtype != torch.float:
-                log_single_rank(
-                    logger,
-                    logging.WARNING,
-                    f"fp32_residual_connection is enabled, overriding pipeline_dtype "
-                    f"from {self.pipeline_dtype} to torch.float to match the "
-                    f"residual stream dtype between pipeline stages.",
-                )
-            self.pipeline_dtype = torch.float
-
         if self.fp16 and self.bf16:
             raise ValueError(
                 f"Only one of self.fp16: {self.fp16} and self.bf16 {self.bf16} should be True."
@@ -1063,56 +971,45 @@ class TransformerConfig(ModelParallelConfig):
                 f"tensor_model_parallel_size ({self.tensor_model_parallel_size})."
             )
 
-        if self.linear_attention_type is not None:
-            warnings.warn(
-                "linear_attention_type is deprecated, "
-                "use experimental_attention_variant instead."
-            )
-            self.experimental_attention_variant = self.linear_attention_type
-            self.linear_attention_type = None
-
-        if self.experimental_attention_variant in ["gated_delta_net"]:
+        if self.experimental_attention_variant == "gated_delta_net":
             assert (
                 self.linear_attention_freq is not None
-            ), f"linear_attention_freq must be set for linear attention."
+            ), f"linear_attention_freq must be set for linear gated_delta_net."
 
-            if self.experimental_attention_variant == "gated_delta_net":
-                # Check required parameters
-                assert (
-                    self.linear_conv_kernel_dim is not None
-                ), "linear_conv_kernel_dim must be set for gated delta net."
-                assert (
-                    self.linear_key_head_dim is not None
-                ), "linear_key_head_dim must be set for gated delta net."
-                assert (
-                    self.linear_value_head_dim is not None
-                ), "linear_value_head_dim must be set for gated delta net."
-                assert (
-                    self.linear_num_key_heads is not None
-                ), "linear_num_key_heads must be set for gated delta net."
-                assert (
-                    self.linear_num_value_heads is not None
-                ), "linear_num_value_heads must be set for gated delta net."
-                assert self.linear_num_value_heads % self.linear_num_key_heads == 0, (
-                    f"linear_num_value_heads ({self.linear_num_value_heads}) must be a multiple of "
-                    f"linear_num_key_heads ({self.linear_num_key_heads})."
-                )
-
-                # Check tensor parallelism compatibility
-                tp_cp_size = self.tensor_model_parallel_size * self.context_parallel_size
-                assert self.linear_num_key_heads % tp_cp_size == 0, (
-                    f"{self.linear_num_key_heads=} must be a multiple of "
-                    f"({self.tensor_model_parallel_size=} * {self.context_parallel_size=})."
-                )
-                assert self.linear_num_value_heads % tp_cp_size == 0, (
-                    f"{self.linear_num_value_heads=} must be a multiple of "
-                    f"({self.tensor_model_parallel_size=} * {self.context_parallel_size=})."
-                )
-        elif self.experimental_attention_variant == "dsa":
+            # Check required parameters
             assert (
-                self.context_parallel_size == 1
-            ), "Currently context parallelism is not supported by DSAttention!"
-            assert not self.apply_rope_fusion, "RoPE fusion is not supported for DSAttention"
+                self.linear_conv_kernel_dim is not None
+            ), "linear_conv_kernel_dim must be set for gated delta net."
+            assert (
+                self.linear_key_head_dim is not None
+            ), "linear_key_head_dim must be set for gated delta net."
+            assert (
+                self.linear_value_head_dim is not None
+            ), "linear_value_head_dim must be set for gated delta net."
+            assert (
+                self.linear_num_key_heads is not None
+            ), "linear_num_key_heads must be set for gated delta net."
+            assert (
+                self.linear_num_value_heads is not None
+            ), "linear_num_value_heads must be set for gated delta net."
+            assert self.linear_num_value_heads % self.linear_num_key_heads == 0, (
+                f"linear_num_value_heads ({self.linear_num_value_heads}) must be a multiple of "
+                f"linear_num_key_heads ({self.linear_num_key_heads})."
+            )
+
+            # Check tensor parallelism compatibility
+            assert (
+                self.linear_num_key_heads % self.tensor_model_parallel_size == 0
+            ), "linear_num_key_heads must be a multiple of tensor_model_parallel_size."
+            assert (
+                self.linear_num_value_heads % self.tensor_model_parallel_size == 0
+            ), "linear_num_value_heads must be a multiple of tensor_model_parallel_size."
+
+            # Do not support yet, but coming soon.
+            assert self.context_parallel_size == 1, (
+                f"Gated delta net does not support context parallel for now,"
+                f" but got {self.context_parallel_size=}."
+            )
 
         if self.fp8:
             # cannot support first last layer bf16 with delayed scaling
@@ -1262,18 +1159,18 @@ class TransformerConfig(ModelParallelConfig):
                 raise ValueError(
                     "moe_expert_capacity_factor must be set to use moe_pad_expert_input_to_capacity"
                 )
-
-        if self.moe_expert_rank_capacity_factor is not None:
-            if not self.use_transformer_engine_op_fuser:
-                raise ValueError(
-                    "moe_expert_rank_capacity_factor requires "
-                    "use_transformer_engine_op_fuser to be enabled."
-                )
-            if self.moe_flex_dispatcher_backend != "hybridep":
-                raise ValueError(
-                    "moe_expert_rank_capacity_factor requires moe_flex_dispatcher_backend to be "
-                    "'hybridep'."
-                )
+        # TODO(zhenhuang12)
+        # if self.moe_expert_rank_capacity_factor is not None:
+        #     if not self.use_transformer_engine_op_fuser:
+        #         raise ValueError(
+        #             "moe_expert_rank_capacity_factor requires "
+        #             "use_transformer_engine_op_fuser to be enabled."
+        #         )
+        #     if self.moe_flex_dispatcher_backend != "hybridep":
+        #         raise ValueError(
+        #             "moe_expert_rank_capacity_factor requires moe_flex_dispatcher_backend to be "
+        #             "'hybridep'."
+        #         )
 
         if self.cpu_offloading and (
             self.cpu_offloading_num_layers < 0 or self.cpu_offloading_num_layers >= self.num_layers
@@ -1344,7 +1241,6 @@ class TransformerConfig(ModelParallelConfig):
                     "mlp",
                     "moe",
                     "shared_experts",
-                    "mhc",
                 }
                 invalid_modules = set(self.recompute_modules) - allowed_modules
                 assert not invalid_modules, (
@@ -1406,50 +1302,6 @@ class TransformerConfig(ModelParallelConfig):
             self.recompute_granularity = "selective"
             if "moe" not in self.recompute_modules:
                 self.recompute_modules.append("moe")
-
-        # Validation for "mhc" in recompute_modules
-        if self.recompute_granularity == "selective" and "mhc" in self.recompute_modules:
-            if not self.enable_hyper_connections:
-                raise ValueError(
-                    "'mhc' in recompute_modules requires enable_hyper_connections=True."
-                )
-            if "mlp" in self.recompute_modules:
-                raise ValueError(
-                    "'mhc' and 'mlp' in recompute_modules cannot be used together. "
-                    "They use different checkpoint mechanisms that may conflict."
-                )
-            if self.mhc_recompute_layer_num is not None and (
-                isinstance(self.mhc_recompute_layer_num, bool)
-                or not isinstance(self.mhc_recompute_layer_num, int)
-                or self.mhc_recompute_layer_num < 1
-            ):
-                raise ValueError(
-                    "mhc_recompute_layer_num must be a positive integer when "
-                    "'mhc' is in recompute_modules."
-                )
-            if self.fine_grained_activation_offloading:
-                raise ValueError(
-                    "'mhc' in recompute_modules is incompatible with "
-                    "fine_grained_activation_offloading. The mHC recompute hook fires "
-                    "before the offloading backward chunk is initialized, causing "
-                    "tensor_pop on a None chunk. Disable one of them."
-                )
-
-        if self.enable_hyper_connections and not (
-            self.recompute_granularity == "selective" and "mhc" in self.recompute_modules
-        ):
-            warnings.warn(
-                "HyperConnections are enabled but 'mhc' is not in "
-                "recompute_modules with selective recompute. Consider adding 'mhc' to "
-                "recompute_modules with selective recompute to reduce activation memory."
-            )
-
-        # Validation for hyper_connections with MTP
-        if self.enable_hyper_connections and self.mtp_num_layers is not None:
-            raise ValueError(
-                "enable_hyper_connections is not compatible with Multi-Token Prediction (MTP). "
-                "Please disable MTP (set mtp_num_layers=None) when using hyper connections."
-            )
 
         if self.fine_grained_activation_offloading:
             assert (
@@ -2093,9 +1945,6 @@ class TransformerConfig(ModelParallelConfig):
             assert (
                 self.recompute_num_layers is None
             ), 'recompute_num_layers must be None when enabling overlap_moe_expert_parallel_comm'
-            assert (
-                "moe" not in self.recompute_modules
-            ), 'disable moe in recompute_modules when enabling overlap_moe_expert_parallel_comm'
 
             # Check if bf16 or fp16 is used
             assert (
@@ -2115,15 +1964,14 @@ class TransformerConfig(ModelParallelConfig):
                 )
 
             if self.cuda_graph_impl != "none":
-                if self.cuda_graph_impl == "transformer_engine":
-                    assert (
-                        self.cuda_graph_impl == "transformer_engine"
-                        and CudaGraphScope.moe not in self.cuda_graph_scope
-                        and CudaGraphScope.mlp not in self.cuda_graph_scope
-                    ), (
-                        'CUDA graph scope on moe and mlp is not '
-                        'supported with overlap_moe_expert_parallel_comm'
-                    )
+                assert (
+                    self.cuda_graph_impl == "transformer_engine"
+                    and CudaGraphScope.moe not in self.cuda_graph_scope
+                    and CudaGraphScope.mlp not in self.cuda_graph_scope
+                ), (
+                    'CUDA graph scope on moe and mlp is not '
+                    'supported with overlap_moe_expert_parallel_comm'
+                )
 
         # Check delay_wgrad_compute compatibility
         if self.delay_wgrad_compute:
@@ -2143,12 +1991,6 @@ class TransformerConfig(ModelParallelConfig):
             assert self.overlap_moe_expert_parallel_comm, (
                 'overlap_moe_expert_parallel_comm must be enabled when enabling '
                 'ep_overlap_early_attn_memory_release'
-            )
-
-        if self.use_dynamic_comp_stream:
-            assert self.overlap_moe_expert_parallel_comm, (
-                'overlap_moe_expert_parallel_comm must be enabled when enabling '
-                'use_dynamic_comp_stream'
             )
 
         if self.context_parallel_size > 1 and self.cp_comm_type is not None:
@@ -2203,31 +2045,18 @@ class TransformerConfig(ModelParallelConfig):
                     f"the number of layers ({self.num_layers})"
                 )
 
-        if self.fallback_to_eager_attn:
-            assert self.transformer_impl == "transformer_engine", (
-                f"fallback_to_eager_attn is only available with transformer_engine implementation,"
-                f" but got {self.transformer_impl=}."
-            )
-
-        if self.fallback_to_eager_attn or self.transformer_impl == "local":
-            if self.context_parallel_size > 1 and self.cp_comm_type is not None:
-                all_cp_comm_types_are_all_gather = (
-                    all(item == "all_gather" for item in self.cp_comm_type)
-                    if isinstance(self.cp_comm_type, list)
-                    else self.cp_comm_type == "all_gather"
-                )
-                if not all_cp_comm_types_are_all_gather:
-                    raise ValueError(
-                        f"fallback_to_eager_attn only supports all_gather communication type "
-                        f"for context parallelism, but got {self.cp_comm_type=} instead."
-                    )
-
         if self.transformer_impl == "inference_optimized":
             assert self.normalization == "RMSNorm"
             assert not self.layernorm_zero_centered_gamma
             assert not self.add_bias_linear
             assert not self.add_qkv_bias
             assert not self.use_kitchen
+
+        if self.experimental_attention_variant == "dsa":
+            assert (
+                self.context_parallel_size == 1
+            ), "Currently context parallelism is not supported by DSAttention!"
+            assert not self.apply_rope_fusion, "RoPE fusion is not supported for DSAttention"
 
         if self.inference_fuse_tp_communication:
             assert self.transformer_impl == "inference_optimized", (
@@ -2240,43 +2069,8 @@ class TransformerConfig(ModelParallelConfig):
                 self.attention_backend == AttnBackend.flash
             ), "Batch invariant mode only supports FlashAttention"
 
-        if self.sequence_packing_scheduler is not None:
-            # Check TE version.
-            if not HAVE_PACKAGING:
-                raise ImportError(
-                    "packaging is not installed. Please install it with `pip install packaging`."
-                )
-            # TODO: remove this after we fix the convergence issue with TE < 2.9.
-            if not (
-                is_te_min_version("2.9.0") or get_te_version() == PkgVersion("2.9.0.dev0+5b3092a")
-            ):
-                raise ValueError(
-                    "SFT sequence packing requires Transformer Engine >= 2.9.0 "
-                    f"but got {get_te_version()} (TE < 2.9.0 may have convergence issues)."
-                )
-
-            # Needed for passing variable sequences between pp stages.
-            self.variable_seq_lengths = True
-
-            # TODO(tailaim): add support for other dispatcher types
-            assert self.moe_token_dispatcher_type == "alltoall", (
-                f"sequence_packing only supports moe_token_dispatcher_type='alltoall', "
-                f"got '{self.moe_token_dispatcher_type}'"
-            )
-
-            supported_schedulers = ['dp_balanced']
-            if (
-                self.sequence_packing_scheduler is not None
-                and self.sequence_packing_scheduler not in supported_schedulers
-            ):
-                raise ValueError(
-                    f"Unsupported scheduler: {self.sequence_packing_scheduler}. "
-                    f"Available schedulers: {supported_schedulers}"
-                )
-
 
 @dataclass
-@experimental_api
 class MLATransformerConfig(TransformerConfig):
     """Configuration object for megatron-core Multi-Latent Attention (MLA) transformers.
 

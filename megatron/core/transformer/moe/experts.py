@@ -42,7 +42,6 @@ from megatron.core.tensor_parallel.utils import divide
 from megatron.core.transformer.mlp import (
     MLP,
     MLPSubmodules,
-    TEActivationFunctionBuilder,
     apply_swiglu_sharded_factory,
 )
 from megatron.core.transformer.module import MegatronModule
@@ -654,7 +653,7 @@ class TEGroupedMLPSubmodules:
 
     linear_fc2: GroupedLinearFc2Builder
 
-    activation_func: TEActivationFunctionBuilder | None = None
+    activation_func: type =None
     """
     Builder for an activation function module; only used if config.use_te_activation_func is True.
     """
@@ -759,23 +758,24 @@ class TEGroupedMLP(MegatronModule):
             set_save_original_input(self.linear_fc1)
 
         # Fused implementation with Transformer Engine op fuser API
-        if self.config.use_transformer_engine_op_fuser:
-            assert (
-                self._is_fused_impl_supported()
-            ), "Fused GroupedMLP is not supported for this configuration."
-        self._with_fused_impl: bool = self.config.use_transformer_engine_op_fuser
+        # if self.config.use_transformer_engine_op_fuser:
+        #     assert (
+        #         self._is_fused_impl_supported()
+        #     ), "Fused GroupedMLP is not supported for this configuration."
+        # self._with_fused_impl: bool = self.config.use_transformer_engine_op_fuser
+        self._with_fused_impl: bool = False
         self._fused_ops: Optional[Tuple[torch.nn.Module]] = None
-        if (
-            self.config.gated_linear_unit
-            and self.config.moe_mlp_glu_interleave_size is not None
-            and not self._with_fused_impl
-        ):
-            logger.warning(
-                "`moe_mlp_glu_interleave_size=%s` is enabled, but fused MoE MLP implementation "
-                "is not supported for this configuration. The non-fused path may incur extra "
-                "tensor reordering/copy overhead each forward pass.",
-                self.config.moe_mlp_glu_interleave_size,
-            )
+        # if (
+        #     self.config.gated_linear_unit
+        #     and self.config.moe_mlp_glu_interleave_size is not None
+        #     and not self._with_fused_impl
+        # ):
+        #     logger.warning(
+        #         "`moe_mlp_glu_interleave_size=%s` is enabled, but fused MoE MLP implementation "
+        #         "is not supported for this configuration. The non-fused path may incur extra "
+        #         "tensor reordering/copy overhead each forward pass.",
+        #         self.config.moe_mlp_glu_interleave_size,
+        #     )
 
         if self.config.fp8 or self.config.fp4:
             assert HAVE_TE, "FP8 and FP4 requires TE."
@@ -807,38 +807,39 @@ class TEGroupedMLP(MegatronModule):
 
     def _is_fused_impl_supported(self) -> bool:
         """Check if the TE op fuser supports implementing this module."""
+        return False
 
-        # Check Transformer Engine installation
-        if not HAVE_TE:
-            return False  # Transformer Engine is not available
-        try:
-            from transformer_engine.pytorch.ops import GroupedLinear, ScaledSwiGLU
-        except ImportError:
-            return False  # Transformer Engine version is too old
+        # # Check Transformer Engine installation
+        # if not HAVE_TE:
+        #     return False  # Transformer Engine is not available
+        # try:
+        #     from transformer_engine.pytorch.ops import GroupedLinear, ScaledSwiGLU
+        # except ImportError:
+        #     return False  # Transformer Engine version is too old
 
-        # Check for unsupported features
-        if self.tp_group.size() > 1:
-            return False  # Tensor parallelism is not supported
-        if self.offload_expert_fc1 or self.offload_moe_act:
-            return False  # Fine-grained activation offloading is not supported
-        if self.config.moe_apply_probs_on_input:
-            return False  # Pre-multiplying probs is not supported
+        # # Check for unsupported features
+        # if self.tp_group.size() > 1:
+        #     return False  # Tensor parallelism is not supported
+        # if self.offload_expert_fc1 or self.offload_moe_act:
+        #     return False  # Fine-grained activation offloading is not supported
+        # if self.config.moe_apply_probs_on_input:
+        #     return False  # Pre-multiplying probs is not supported
 
-        # Check grouped linear modules
-        if not isinstance(self.linear_fc1, te.pytorch.GroupedLinear):
-            return False
-        if not isinstance(self.linear_fc2, te.pytorch.GroupedLinear):
-            return False
-        if self.linear_fc1.need_backward_dw() or self.linear_fc2.need_backward_dw():
-            return False  # Delayed weight gradient compuation is not supported
+        # # Check grouped linear modules
+        # if not isinstance(self.linear_fc1, te.pytorch.GroupedLinear):
+        #     return False
+        # if not isinstance(self.linear_fc2, te.pytorch.GroupedLinear):
+        #     return False
+        # if self.linear_fc1.need_backward_dw() or self.linear_fc2.need_backward_dw():
+        #     return False  # Delayed weight gradient compuation is not supported
 
-        # Check activation
-        if self.activation_func != F.silu or not self.config.gated_linear_unit:
-            return False  # Expected SwiGLU activation
+        # # Check activation
+        # if self.activation_func != F.silu or not self.config.gated_linear_unit:
+        #     return False  # Expected SwiGLU activation
 
-        if not self.config.use_transformer_engine_op_fuser:
-            return False
-        return True
+        # if not self.config.use_transformer_engine_op_fuser:
+        #     return False
+        # return True
 
     def _make_fused_ops(self) -> torch.nn.Module:
         """Construct fused module for FC1, activation, and FC2."""
@@ -1040,16 +1041,16 @@ class TEGroupedMLP(MegatronModule):
         """
 
         # Call fused impl if enabled
-        if self._with_fused_impl:
-            output = self._fused_forward(
-                permuted_local_hidden_states, tokens_per_expert, permuted_probs
-            )
-            output_bias = None
-            return output, output_bias
+        # if self._with_fused_impl:
+        #     output = self._fused_forward(
+        #         permuted_local_hidden_states, tokens_per_expert, permuted_probs
+        #     )
+        #     output_bias = None
+        #     return output, output_bias
 
         # Apply padding if needed
         unpadded_tokens_per_expert = None
-        tokens_per_expert: list[int] = tokens_per_expert.tolist()
+        # tokens_per_expert: list[int] = tokens_per_expert.tolist()
         permuted_probs = permuted_probs.unsqueeze(-1)
         if self.config.moe_router_padding_for_quantization:
             # Padding has already been applied in router
@@ -1108,10 +1109,7 @@ class TEGroupedMLP(MegatronModule):
         def bias_act_func(intermediate_parallel, bias_parallel, permuted_probs):
 
             # Whether activation function is interleaved GLU
-            with_glu_interleaving = (
-                self.config.gated_linear_unit
-                and self.config.moe_mlp_glu_interleave_size is not None
-            )
+            with_glu_interleaving = False
 
             def remove_glu_interleaving(x: torch.Tensor) -> torch.Tensor:
                 """Reorder tensor so gate and linear units are contiguous.
@@ -1260,7 +1258,7 @@ class TEGroupedMLP(MegatronModule):
         self, prefix: str = '', sharded_offsets: tuple = (), metadata: Optional[dict] = None
     ) -> ShardedStateDict:
         """
-        Maps local expert to global experts.
+        Maps local expert to global -experts.
         The sharded state dict is interchangable with SequentialMLP's.
         """
         # Guard for cases metadata is not provided

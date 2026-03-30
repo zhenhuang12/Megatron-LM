@@ -1,5 +1,6 @@
 # Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
+import logging
 from contextlib import nullcontext
 from typing import Any
 
@@ -7,9 +8,12 @@ import torch
 import triton
 import triton.language as tl
 
+from megatron.core._rank_utils import log_single_rank
 from megatron.core.optimizer.distrib_optimizer import DistributedOptimizer
 from megatron.core.full_cuda_graph import FullCudaGraphWrapper
 from megatron.core.utils import get_attr_wrapped_model
+
+logger = logging.getLogger(__name__)
 
 GLOBAL_BLOCK_SIZE = 1024
 SCALE_INV_BLOCK_SIZE = 32
@@ -24,7 +28,9 @@ class PagedStashBuffer:
     Uses per-buffer free lists (circular buffer) tracked as two-element state: [0]=CUDA, [1]=host.
     """
 
-    def __init__(self, num_tokens, hidden_size, page_size, device, overflow, dtype, num_tokens_host=0):
+    def __init__(
+        self, num_tokens, hidden_size, page_size, device, overflow, host_spill, dtype, num_tokens_host=0
+    ):
         """
         Args:
             num_tokens: Maximum number of tokens the CUDA buffer can hold
@@ -32,6 +38,7 @@ class PagedStashBuffer:
             page_size: Number of tokens per page
             device: Device for the buffer
             overflow: Overflow flag tensor (shared across all buffers)
+            host_spill: Global flag set to 1 if any stash used pinned host (shared)
             dtype: Data type
             num_tokens_host: If > 0, allocate pinned host buffer with this many tokens for spillover.
         """
@@ -40,6 +47,7 @@ class PagedStashBuffer:
         self.device = device
         self.dtype = dtype
         self.overflow = overflow  # GPU flag (shared)
+        self.host_spill = host_spill
 
         # CUDA buffer
         self.num_cuda_pages = (num_tokens + page_size - 1) // page_size
@@ -49,8 +57,10 @@ class PagedStashBuffer:
         )
 
         # Host buffer (pinned), optional
-        self.num_host_pages = (num_tokens_host + page_size - 1) // page_size if num_tokens_host > 0 else 0
-        self.total_host_tokens = self.num_host_pages * page_size if self.num_host_pages > 0 else 0
+        self.num_host_pages = (
+            num_tokens_host + page_size - 1) // page_size if num_tokens_host > 0 else 0
+        self.total_host_tokens = self.num_host_pages * \
+            page_size if self.num_host_pages > 0 else 0
         if self.num_host_pages > 0:
             self.host_buffer = torch.empty(
                 (self.total_host_tokens, hidden_size), dtype=dtype, device='cpu', pin_memory=True
@@ -68,11 +78,14 @@ class PagedStashBuffer:
         )
 
         # Free list arrays (device memory): page IDs for each buffer
-        self.free_list_cuda = torch.arange(self.num_cuda_pages, dtype=torch.int64, device=device)
+        self.free_list_cuda = torch.arange(
+            self.num_cuda_pages, dtype=torch.int64, device=device)
         if self.num_host_pages > 0:
-            self.free_list_host = torch.arange(self.num_host_pages, dtype=torch.int64, device=device)
+            self.free_list_host = torch.arange(
+                self.num_host_pages, dtype=torch.int64, device=device)
         else:
-            self.free_list_host = torch.empty(0, dtype=torch.int64, device=device)
+            self.free_list_host = torch.empty(
+                0, dtype=torch.int64, device=device)
 
         # Pre-allocated reset values (CUDA graph safe: no allocation in reset())
         self._reset_tail = torch.tensor(
@@ -118,6 +131,8 @@ def _paged_stash_copy_kernel(
     free_list_capacity_ptr,
     page_record_ptr,
     overflow_ptr,
+    # 1 if any successful host spill (not set on overflow path)
+    host_spill_global_ptr,
     spilled_to_host_ptr,   # Output: 0 = stored in CUDA, 1 = stored in host or overflow
     new_free_list_head_ptr,  # Output: shape (2,) updated heads
     PAGE_SIZE: tl.constexpr,
@@ -152,15 +167,20 @@ def _paged_stash_copy_kernel(
     cap = cap_cuda
     new_head_cuda = head_cuda + required_pages
     new_head_host = head_host
-    
+
     if overflow == 1:
+        # No stash; preserve heads so Python copy_ does not write garbage into the buffer.
+        if pid == 0:
+            tl.store(new_free_list_head_ptr, head_cuda)
+            tl.store(new_free_list_head_ptr + 1, head_host)
         return
 
     # Only when CUDA is full: load host state and maybe switch to host
     if not use_cuda:
         tail_host = tl.load(free_list_tail_ptr + 1)
         cap_host = tl.load(free_list_capacity_ptr + 1)
-        use_host = HAS_HOST_BUFFER == 1 and (tail_host - head_host) >= required_pages
+        use_host = HAS_HOST_BUFFER == 1 and (
+            tail_host - head_host) >= required_pages
         if use_host:
             spill = 1
             dst_ptr = host_dst_ptr
@@ -179,6 +199,8 @@ def _paged_stash_copy_kernel(
 
     if pid == 0:
         tl.store(spilled_to_host_ptr, spill)
+        if spill == 1:
+            tl.store(host_spill_global_ptr, 1)
 
     # Copy loop: strided over tokens
     token_idx = pid
@@ -203,7 +225,8 @@ def _paged_stash_copy_kernel(
             for iter in range(num_iters):
                 hidden_offsets = tl.arange(0, BLOCK_SIZE) + iter * BLOCK_SIZE
                 hidden_mask = hidden_offsets < HIDDEN_SIZE
-                data = tl.load(src_base + hidden_offsets, mask=hidden_mask, other=0)
+                data = tl.load(src_base + hidden_offsets,
+                               mask=hidden_mask, other=0)
                 tl.store(dst_base + hidden_offsets, data, mask=hidden_mask)
         else:
             for iter in range(elements_per_thread):
@@ -251,6 +274,13 @@ def _paged_stash_pop_kernel(
     tail_host = tl.load(free_list_tail_ptr + 1)
     cap_cuda = tl.load(free_list_capacity_ptr)
 
+    if overflow == 1:
+        # No pop; preserve tails so Python copy_ does not write garbage into the buffer.
+        if pid == 0:
+            tl.store(new_free_list_tail_ptr, tail_cuda)
+            tl.store(new_free_list_tail_ptr + 1, tail_host)
+        return
+
     # Assume CUDA path
     src_ptr = cuda_src_ptr
     free_list_ptr = free_list_cuda_ptr
@@ -258,21 +288,25 @@ def _paged_stash_pop_kernel(
     cap = cap_cuda
     new_tail_cuda = tail_cuda + required_pages
     new_tail_host = tail_host
+    
+    # TODO(zhenhuang12): remove this after debugging
+    tl.device_assert (spill != 1)
 
     # Only when spilled to host: load host state and switch
-    if spill == 1:
-        cap_host = tl.load(free_list_capacity_ptr + 1)
-        if cap_host == 0:
-            return
-        src_ptr = host_src_ptr
-        free_list_ptr = free_list_host_ptr
-        tail = tail_host
-        cap = cap_host
-        new_tail_cuda = tail_cuda
-        new_tail_host = tail_host + required_pages
-
-    if overflow == 1:
-        return
+    # if spill == 1:
+    #     cap_host = tl.load(free_list_capacity_ptr + 1)
+    #     if cap_host == 0:
+    #         # Cannot pop from host; preserve tails (no-op for free-list state).
+    #         if pid == 0:
+    #             tl.store(new_free_list_tail_ptr, tail_cuda)
+    #             tl.store(new_free_list_tail_ptr + 1, tail_host)
+    #         return
+    #     src_ptr = host_src_ptr
+    #     free_list_ptr = free_list_host_ptr
+    #     tail = tail_host
+    #     cap = cap_host
+    #     new_tail_cuda = tail_cuda
+    #     new_tail_host = tail_host + required_pages
 
     token_idx = pid
     while token_idx < num_tokens:
@@ -293,7 +327,8 @@ def _paged_stash_pop_kernel(
             for iter in range(num_iters):
                 hidden_offsets = tl.arange(0, BLOCK_SIZE) + iter * BLOCK_SIZE
                 hidden_mask = hidden_offsets < HIDDEN_SIZE
-                data = tl.load(src_base + hidden_offsets, mask=hidden_mask, other=0)
+                data = tl.load(src_base + hidden_offsets,
+                               mask=hidden_mask, other=0)
                 tl.store(dst_base + hidden_offsets, data, mask=hidden_mask)
         else:
             for iter in range(elements_per_thread):
@@ -324,7 +359,7 @@ class PagedTensor:
         vp_stage=None,
         original_shape=None,
         schedule_layer_no=None,
-        layer_name=None,
+        is_columnwise_scale_inv=None,
         max_num_tokens=None,
         hidden_size=None,
         page_size=64,
@@ -350,24 +385,28 @@ class PagedTensor:
         self.avg_num_tokens = avg_num_tokens
         self.vp_stage = vp_stage
         self.schedule_layer_no = schedule_layer_no
-        self.layer_name = layer_name
+        self.is_columnwise_scale_inv = is_columnwise_scale_inv
         self.max_num_tokens = max_num_tokens
         self.hidden_size = hidden_size
         self.page_size = page_size
 
         # Original tensor information
-        self.original_shape = list(tensor.shape) if original_shape is None else original_shape
+        self.original_shape = list(
+            tensor.shape) if original_shape is None else original_shape
         self.element_size = tensor.element_size()
         self.dtype = tensor.dtype
         self.device = tensor.device
 
         # Calculate number of pages needed
-        self.max_num_pages = (self.max_num_tokens + page_size - 1) // page_size  # Ceiling division
+        self.max_num_pages = (self.max_num_tokens +
+                              page_size - 1) // page_size  # Ceiling division
 
         # Page record: stores which pages are being used for this tensor
-        self.page_record = torch.zeros(self.max_num_pages, dtype=torch.int64, device=self.device)
+        self.page_record = torch.zeros(
+            self.max_num_pages, dtype=torch.int64, device=self.device)
         # Set by copy kernel: 0 = data in CUDA stash, 1 = data in host (pinned) stash
-        self.spilled_to_host = torch.zeros(1, dtype=torch.int64, device=self.device)
+        self.spilled_to_host = torch.zeros(
+            1, dtype=torch.int64, device=self.device)
 
     @property
     def schedule_layer(self):
@@ -379,7 +418,7 @@ class PagedTensor:
         self._tensor = self._tensor.contiguous()
         if self.num_tokens_tensor.dim() == 0:
             self.num_tokens_tensor = self.num_tokens_tensor.reshape(1)
-        if 'columnwise_scale_inv' in self.layer_name:
+        if self.is_columnwise_scale_inv:
             num_tokens_tensor = self.num_tokens_tensor // SCALE_INV_BLOCK_SIZE
             max_num_tokens = self.max_num_tokens // SCALE_INV_BLOCK_SIZE
         else:
@@ -391,7 +430,8 @@ class PagedTensor:
         num_blocks = min(max_num_tokens, max_blocks)
         grid = (num_blocks,)
 
-        new_free_list_head = torch.empty(2, dtype=torch.int64, device=self.device)
+        new_free_list_head = torch.empty(
+            2, dtype=torch.int64, device=self.device)
         has_host = 1 if paged_stash_buffer.host_buffer is not None else 0
         host_dst = (
             paged_stash_buffer.host_buffer
@@ -411,6 +451,7 @@ class PagedTensor:
             paged_stash_buffer.free_list_capacity,
             self.page_record,
             paged_stash_buffer.overflow,
+            paged_stash_buffer.host_spill,
             self.spilled_to_host,
             new_free_list_head,
             PAGE_SIZE=self.page_size,
@@ -418,20 +459,17 @@ class PagedTensor:
             BLOCK_SIZE=BLOCK_SIZE,
             HAS_HOST_BUFFER=has_host,
         )
-        # if self.spilled_to_host.item() == 1:
-        #     print(f"PagedTensor {self.layer_name} spilled to host", flush=True)
-        # else:
-        #     print(f"PagedTensor {self.layer_name} stashed to cuda", flush=True)
         paged_stash_buffer.free_list_head.copy_(new_free_list_head)
         self._original_tensor = self._tensor
         self._tensor = None
 
     def reload_from_stash(self, paged_stash_buffer: PagedStashBuffer, max_blocks=2048):
         """Reload the paged tensor from paged stash buffer (CUDA or host from spilled_to_host)."""
-        self._tensor = torch.empty(self.original_shape, dtype=self.dtype, device=self.device)
+        self._tensor = torch.empty(
+            self.original_shape, dtype=self.dtype, device=self.device)
         tensor_to_reload = self._tensor
 
-        if 'columnwise_scale_inv' in self.layer_name:
+        if self.is_columnwise_scale_inv:
             num_tokens_tensor = self.num_tokens_tensor // SCALE_INV_BLOCK_SIZE
             max_num_tokens = self.max_num_tokens // SCALE_INV_BLOCK_SIZE
         else:
@@ -441,7 +479,8 @@ class PagedTensor:
         num_blocks = min(max_num_tokens, max_blocks)
         grid = (num_blocks,)
 
-        new_free_list_tail = torch.empty(2, dtype=torch.int64, device=self.device)
+        new_free_list_tail = torch.empty(
+            2, dtype=torch.int64, device=self.device)
         host_src = (
             paged_stash_buffer.host_buffer
             if paged_stash_buffer.host_buffer is not None
@@ -510,7 +549,8 @@ class PP_PostScheduleFunction(torch.autograd.Function):
         ctx.vp_stage = stash_manager.current_vp_stage
         if ctx.vp_stage is None:
             ctx.vp_stage = 0
-        ctx.layer_no, ctx.microbatch_no = stash_manager.update_pp_schedule(ctx.vp_stage + 1)
+        ctx.layer_no, ctx.microbatch_no = stash_manager.update_pp_schedule(
+            ctx.vp_stage + 1)
 
         # Initiate stash for current layer and reload for next layer
         if stash_manager.status == 'captured':
@@ -525,7 +565,8 @@ class PP_PostScheduleFunction(torch.autograd.Function):
                 ctx.stash_manager.stash_paged_tensors(current_schedule_layer)
                 if next_schedule_layer < 0:
                     # reload for next backward layer
-                    ctx.stash_manager.reload_paged_tensors(-next_schedule_layer, no_wait=True)
+                    ctx.stash_manager.reload_paged_tensors(
+                        -next_schedule_layer, no_wait=True)
             else:
                 ctx.stash_manager.remove_paged_tensor_from_stash()
 
@@ -606,6 +647,7 @@ class PagedStashManager:
         self.avg_num_tokens = None
         self.stash_buffers = None
         self.overflow = None
+        self.host_spill = None
         self.device = None
 
         # Page size for paged memory management (default; overwritten from config in paged_stash_reset)
@@ -665,7 +707,8 @@ class PagedStashManager:
                     paged_tensor = self.paged_tensors_to_stash.pop(0)
                     stash_buffer = self.stash_buffers[paged_tensor.dtype][paged_tensor.hidden_size]
                     paged_tensor.offload_to_stash(stash_buffer)
-                    self.paged_tensors_to_reload[pp_schedule_layer].append(paged_tensor)
+                    self.paged_tensors_to_reload[pp_schedule_layer].append(
+                        paged_tensor)
                     self.paged_tensors_stash_in_progress.append(paged_tensor)
             else:
                 pass
@@ -701,7 +744,8 @@ class PagedStashManager:
                     if len(self.paged_tensors_to_reload[item]) > 0:
                         count += 1
                 while len(self.paged_tensors_to_reload[pp_schedule_layer]) > 0:
-                    paged_tensor = self.paged_tensors_to_reload[pp_schedule_layer].pop(0)
+                    paged_tensor = self.paged_tensors_to_reload[pp_schedule_layer].pop(
+                        0)
                     stash_buffer = self.stash_buffers[paged_tensor.dtype][paged_tensor.hidden_size]
                     paged_tensor.reload_from_stash(stash_buffer)
             else:
@@ -719,6 +763,7 @@ class PagedStashManager:
         """Allocate stash buffers organized by [dtype][hidden_size]."""
         self.stash_buffers = {}
         self.overflow = torch.zeros(1, dtype=torch.int64, device=self.device)
+        self.host_spill = torch.zeros(1, dtype=torch.int64, device=self.device)
 
         cuda_factor = stash_buffer_size_factor_cuda
         cpu_factor = stash_buffer_size_factor_cpu
@@ -748,6 +793,13 @@ class PagedStashManager:
             host_tokens_dict = None
             cpu_scale = 0.0
 
+        if max_tokens_dict is None:
+            log_single_rank(
+                logger,
+                logging.INFO,
+                "Paged stash: max_tokens_dict is None, skipping stash buffer allocation",
+            )
+            return
         for dtype, hidden_size in max_tokens_dict:
             if dtype not in self.stash_buffers:
                 self.stash_buffers[dtype] = {}
@@ -758,13 +810,15 @@ class PagedStashManager:
                 if host_tokens_dict is not None and (dtype, hidden_size) in host_tokens_dict
                 else 0
             )
-            buf_dtype = torch.uint8 if dtype in [torch.float8_e4m3fn, torch.float8_e8m0fnu] else dtype
+            buf_dtype = torch.uint8 if dtype in [
+                torch.float8_e4m3fn, torch.float8_e8m0fnu] else dtype
             self.stash_buffers[dtype][hidden_size] = PagedStashBuffer(
                 num_tokens,
                 hidden_size,
                 self.page_size,
                 self.device,
                 self.overflow,
+                self.host_spill,
                 buf_dtype,
                 num_tokens_host=num_tokens_host,
             )
@@ -772,7 +826,8 @@ class PagedStashManager:
             msg = f'allocate_stash_buffers cuda: {sb.cuda_buffer.shape}'
             if sb.host_buffer is not None:
                 msg += f' host: {sb.host_buffer.shape}'
-            print(f'{msg} dtype={sb.dtype} ({dtype})')
+            msg += f' dtype={sb.dtype} ({dtype})'
+            log_single_rank(logger, logging.INFO, msg)
 
     def update_pp_schedule(self, vp_stage, layer_no=None, microbatch_no=None):
         """Update the pp schedule."""
@@ -788,15 +843,14 @@ class PagedStashManager:
             microbatch_no = self.current_microbatch[vp_stage_index]
 
         if self.status == 'capture':
-            self._pp_schedule.append(self.get_schedule_layer(vp_stage, layer_no, microbatch_no))
-            num_tokens = self.num_tokens_tensor.item()
+            self._pp_schedule.append(self.get_schedule_layer(
+                vp_stage, layer_no, microbatch_no))
 
         expected = self.get_schedule_layer(vp_stage, layer_no, microbatch_no)
         actual = self._pp_schedule[self.current_schedule_index]
         assert actual == expected, f"schedule {actual} != {expected}"
 
         return layer_no, microbatch_no
-
 
     def update_model_chunk(self, vp_stage_index):
         """Update layer=1, increment microbatch of new vp vp_stage."""
@@ -816,23 +870,21 @@ class PagedStashManager:
         if (
             self.max_num_tokens is None
             or tensor.dim() == 0
-            or not hasattr(tensor, 'grouped_name')
-            or (tensor.size(0) != self.max_num_tokens and (tensor.logical_shape is None or tensor.logical_shape[0] != self.max_num_tokens))
+            or tensor.size(0) != self.max_num_tokens
+            # or not hasattr(tensor, 'grouped_tensor_scale_inv')
         ):
             return tensor.detach()
 
         assert isinstance(tensor, torch.Tensor), f"tensor is not a torch.Tensor {type(tensor)}"
-        #if hasattr(tensor, 'grouped_name'):
-        #    print (f'on_save_for_backward {self.status} tensor: num_tokens: {self.num_tokens_tensor.item()}-{type(tensor)}-{tensor.shape}-{tensor.dtype}-{hex(tensor.data_ptr())}-grouped: name: {tensor.grouped_name} element_size: {tensor.element_size()} logical_shape: {tensor.logical_shape if hasattr(tensor, 'logical_shape') else None}')
-        #else:
-        #    print (f'on_save_for_backward {self.status} tensor: num_tokens: {self.num_tokens_tensor.item()}-{type(tensor)}-{tensor.shape}-{tensor.dtype}-{hex(tensor.data_ptr())} element_size: {tensor.element_size()} logical_shape: {tensor.logical_shape if hasattr(tensor, 'logical_shape') else None}')
 
         original_shape = tensor.shape
-        grouped_name = tensor.grouped_name
+        # columnwise_scale_inv = tensor.grouped_tensor_scale_inv
+        # TODO(zhenhuang12): add support for columnwise_scale_invs
+        columnwise_scale_inv = False
         tensor = tensor.flatten()
         dtype = tensor.dtype
-        columnwise_scale_inv = 'columnwise_scale_inv' in grouped_name
-        hidden_size = tensor.numel() // (self.max_num_tokens if not columnwise_scale_inv else self.max_num_tokens // SCALE_INV_BLOCK_SIZE)
+        hidden_size = tensor.numel(
+        ) // (self.max_num_tokens if not columnwise_scale_inv else self.max_num_tokens // SCALE_INV_BLOCK_SIZE)
 
         if self.max_tokens_across_vp_stages is None:
             self.max_tokens_across_vp_stages = {}
@@ -856,7 +908,8 @@ class PagedStashManager:
                 self.temp_avg_tokens_across_vp_stages[dtype, hidden_size] = 0
                 self.max_avg_tokens_across_vp_stages[dtype, hidden_size] = 0
 
-            self.temp_tokens_across_vp_stages[dtype, hidden_size] += actual_num_tokens
+            self.temp_tokens_across_vp_stages[dtype,
+                                              hidden_size] += actual_num_tokens
             self.max_tokens_across_vp_stages[dtype, hidden_size] = max(
                 self.max_tokens_across_vp_stages[dtype, hidden_size],
                 self.temp_tokens_across_vp_stages[dtype, hidden_size],
@@ -864,7 +917,8 @@ class PagedStashManager:
 
             # Track avg tokens across vp stages (if provided) using the same accumulation model.
             if avg_num_tokens is not None:
-                self.temp_avg_tokens_across_vp_stages[dtype, hidden_size] += (avg_num_tokens if not columnwise_scale_inv else avg_num_tokens // SCALE_INV_BLOCK_SIZE)
+                self.temp_avg_tokens_across_vp_stages[dtype, hidden_size] += (
+                    avg_num_tokens if not columnwise_scale_inv else avg_num_tokens // SCALE_INV_BLOCK_SIZE)
                 self.max_avg_tokens_across_vp_stages[dtype, hidden_size] = max(
                     self.max_avg_tokens_across_vp_stages[dtype, hidden_size],
                     self.temp_avg_tokens_across_vp_stages[dtype, hidden_size],
@@ -874,11 +928,12 @@ class PagedStashManager:
             # the saved tensor to actual num_tokens
             new_size = (actual_num_tokens * hidden_size,)
 
-            tensor_truncated = torch.empty(new_size, dtype=dtype, device=tensor.device)
+            tensor_truncated = torch.empty(
+                new_size, dtype=dtype, device=tensor.device)
             tensor_truncated.copy_(tensor[: actual_num_tokens * hidden_size])
             tensor = tensor_truncated
 
-        tensor.grouped_name = grouped_name
+        tensor.grouped_tensor_scale_inv = columnwise_scale_inv
         paged_tensor = PagedTensor(
             tensor,
             num_tokens_tensor=self.num_tokens_tensor,
@@ -891,7 +946,7 @@ class PagedStashManager:
                 and self.current_schedule_index < len(self._pp_schedule)
                 else None
             ),
-            layer_name=tensor.grouped_name,
+            is_columnwise_scale_inv=columnwise_scale_inv,
             max_num_tokens=self.max_num_tokens,
             hidden_size=hidden_size,
             page_size=self.page_size,
@@ -907,17 +962,19 @@ class PagedStashManager:
         Returns the actual tensor (potentially reloading from CPU).
         """
         if isinstance(saved_state, (PagedTensor)):
-            columnwise_scale_inv = 'columnwise_scale_inv' in saved_state.layer_name
+            columnwise_scale_inv = saved_state.is_columnwise_scale_inv
             if self.status == 'capture':
                 num_tokens = saved_state.num_tokens_tensor.item()
                 key = (saved_state.dtype, saved_state.hidden_size)
                 if key in self.temp_tokens_across_vp_stages:
-                    self.temp_tokens_across_vp_stages[key] -= (num_tokens if not columnwise_scale_inv else num_tokens // SCALE_INV_BLOCK_SIZE)
+                    self.temp_tokens_across_vp_stages[key] -= (
+                        num_tokens if not columnwise_scale_inv else num_tokens // SCALE_INV_BLOCK_SIZE)
                 if (
                     saved_state.avg_num_tokens is not None
                     and key in self.temp_avg_tokens_across_vp_stages
                 ):
-                    self.temp_avg_tokens_across_vp_stages[key] -= (int(saved_state.avg_num_tokens) if not columnwise_scale_inv else int(saved_state.avg_num_tokens) // SCALE_INV_BLOCK_SIZE)
+                    self.temp_avg_tokens_across_vp_stages[key] -= (int(saved_state.avg_num_tokens) if not columnwise_scale_inv else int(
+                        saved_state.avg_num_tokens) // SCALE_INV_BLOCK_SIZE)
 
                 # Handle 1-byte tensors (torch.uint8)
                 dtype = saved_state._tensor.dtype
@@ -927,11 +984,13 @@ class PagedStashManager:
                 # Pad the tensor to the max number of tokens
                 # check if the tensor is 1D
                 assert saved_state._tensor.ndim == 1, f"saved_state._tensor.ndim is not 1 {saved_state._tensor.ndim}"
-                npad = (self.max_num_tokens - num_tokens) * saved_state.hidden_size
+                npad = (self.max_num_tokens - num_tokens) * \
+                    saved_state.hidden_size
                 if columnwise_scale_inv:
                     npad = npad // SCALE_INV_BLOCK_SIZE
                 pad = (0, npad)
-                saved_state._tensor = torch.nn.functional.pad(saved_state._tensor, pad).view(dtype)
+                saved_state._tensor = torch.nn.functional.pad(
+                    saved_state._tensor, pad).view(dtype)
 
             assert (
                 saved_state._tensor is not None
@@ -978,7 +1037,6 @@ class PagedStashContext:
 
 def paged_stash_group_start(tensor):
     """Mark the start of a layer group and prepare for stash/reload."""
-    rank = torch.distributed.get_rank()
     stash_manager = PagedStashManager.get_instance()
     if not stash_manager.enabled:
         return tensor
@@ -997,7 +1055,8 @@ def get_paged_stash_context(
         return nullcontext()
     stash_manager.max_num_tokens = max_num_tokens
     stash_manager.avg_num_tokens = avg_num_tokens
-    assert num_tokens_tensor is not None and isinstance(num_tokens_tensor, torch.Tensor)
+    assert num_tokens_tensor is not None and isinstance(
+        num_tokens_tensor, torch.Tensor)
     stash_manager.num_tokens_tensor = num_tokens_tensor
     stash_manager.set_current_layer_name(name) if name is not None else None
     pack_unpack_context = PagedStashContext(stash_manager)
@@ -1021,12 +1080,6 @@ def paged_stash_init_chunk_handler(vp_size, vp_stage):
     stash_manager.current_vp_stage = vp_stage if vp_stage is not None else 0
     stash_manager.update_model_chunk(stash_manager.current_vp_stage)
 
-def paged_stash_set_last_layer(is_last_layer=False):
-    """Set the last layer flag."""
-    stash_manager = PagedStashManager.get_instance()
-    if not stash_manager.enabled:
-        return
-    stash_manager._last_layer = is_last_layer
 
 def paged_stash_reset(enabled=True, config=None):
     """Reset the chunk handler, called at the start of a training iteration.
@@ -1049,7 +1102,6 @@ def paged_stash_reset(enabled=True, config=None):
         stash_manager.status = 'capture'
     elif stash_manager.status == 'capture':
         stash_manager.status = 'captured'
-        print (f'schedule {stash_manager._pp_schedule}')
         cuda_factor = config.stash_buffer_size_factor_cuda if config is not None else 1.10
         cpu_factor = config.stash_buffer_size_factor_cpu if config is not None else 0.0
         stash_manager.allocate_stash_buffers(
@@ -1060,16 +1112,14 @@ def paged_stash_reset(enabled=True, config=None):
         pass
 
     if stash_manager.status == 'captured':
-        if not torch.cuda.is_current_stream_capturing():
-            overflow = stash_manager.overflow.item()
-            assert overflow == 0, f"PagedStashManager overflow!!!"
-
         for dtype in stash_manager.stash_buffers.keys():
             for hidden_size in stash_manager.stash_buffers[dtype].keys():
                 stash_manager.stash_buffers[dtype][hidden_size].reset()
         stash_manager.overflow.zero_()
+        stash_manager.host_spill.zero_()
         stash_manager.current_layer = [1 for _ in range(stash_manager.vp_size)]
-        stash_manager.current_microbatch = [0 for _ in range(stash_manager.vp_size)]
+        stash_manager.current_microbatch = [
+            0 for _ in range(stash_manager.vp_size)]
         assert (
             len(stash_manager.paged_tensors_to_stash) == 0
         ), f"paged_tensors_to_stash is not empty {stash_manager.paged_tensors_to_stash}"
@@ -1078,6 +1128,7 @@ def paged_stash_reset(enabled=True, config=None):
             f"{stash_manager.paged_tensors_stash_in_progress}"
         )
 
+
 def check_paged_stash_overflow():
     """Check if paged stash overflow"""
     stash_manager = PagedStashManager.get_instance()
@@ -1085,6 +1136,15 @@ def check_paged_stash_overflow():
         return torch.zeros(1, dtype=torch.bool, device='cuda')
     overflow = stash_manager.overflow.ne(0)
     return overflow
+
+
+def check_paged_stash_host_spill():
+    """True if any activation was stashed to pinned host (successful spill, not overflow path)."""
+    stash_manager = PagedStashManager.get_instance()
+    if not stash_manager.enabled or stash_manager.host_spill is None:
+        return torch.zeros(1, dtype=torch.bool, device='cuda')
+    return stash_manager.host_spill.ne(0)
+
 
 class PagedStashRunner:
     """Runner for paged stash"""
@@ -1114,24 +1174,26 @@ class PagedStashRunner:
                         mlp.token_dispatcher, 'check_over_budget'
                     ):
                         self.moe_layers.append(mlp)
-        print (f"PagedStashRunner: Moe layers {len(self.moe_layers)}!!!")
 
     def data_read(self, data_iterator, model, training, num_microbatches):
         """Read all microbatch inputs from Dataloader and copy to static buffers."""
         data_iterator_saved = []
         if not isinstance(model, list) or len(model) == 1:
-            assert not isinstance(data_iterator, list) or len(data_iterator) == 1
-            iterator0 = data_iterator if not isinstance(data_iterator, list) else data_iterator[0]
+            assert not isinstance(data_iterator, list) or len(
+                data_iterator) == 1
+            iterator0 = data_iterator if not isinstance(
+                data_iterator, list) else data_iterator[0]
             data_list = []
             if iterator0 is not None:
                 for b in range(num_microbatches):
                     data_list.append(next(iterator0))
-                data_iterator_saved.append(data_list)
+                data_iterator_saved.append(iter(data_list))
                 data_list = [iter(data_list)]
             else:
                 data_list.append(None)
         else:
-            assert isinstance(data_iterator, list) and len(data_iterator) == len(model)
+            assert isinstance(data_iterator, list) and len(
+                data_iterator) == len(model)
             data_list = []
             for i in range(len(model)):
                 if data_iterator[i] is not None:
@@ -1145,21 +1207,35 @@ class PagedStashRunner:
         return data_iterator_saved, data_list
 
     def check_moe_overflow(self):
-        # check for paged stash overflow
-        overflow = check_paged_stash_overflow()
-        # check for token dispatcher overflow
+        """(stash_overflow_rank_sum, overbudget_rank_sum, host_spill_rank_sum); one all_reduce."""
+        stash_overflow = check_paged_stash_overflow().view(-1)[0]
+        host_spill = check_paged_stash_host_spill().view(-1)[0]
+        overbudget = torch.zeros(
+            1, dtype=torch.bool, device=stash_overflow.device).view(-1)[0]
         for mlp in self.moe_layers:
-            overbudget = mlp.token_dispatcher.check_over_budget()
-            overflow |= overbudget
+            ob = mlp.token_dispatcher.check_over_budget()
+            if ob is not None:
+                overbudget |= ob.view(-1)[0]
 
-        overflow_int = overflow.to(torch.int32)
-        torch.distributed.all_reduce(overflow_int, op=torch.distributed.ReduceOp.SUM)
-        overflow_int = overflow_int.item()
-        return overflow_int
+        flags = torch.stack(
+            [
+                stash_overflow.to(torch.int32),
+                overbudget.to(torch.int32),
+                host_spill.to(torch.int32),
+            ],
+            dim=0,
+        )
+        torch.distributed.all_reduce(flags, op=torch.distributed.ReduceOp.SUM)
+        return flags[0].item(), flags[1].item(), flags[2].item()
 
     def prepare_for_rerun(self, is_training=True):
         """Prepare for rerun"""
-        print (f"!!!!!!!! Attempting to run without expert_rank_capacity_factor padding")
+        log_single_rank(
+            logger,
+            logging.WARNING,
+            "Paged stash: rerunning forward-backward without moe_expert_rank_capacity_factor padding "
+            "and with moe_paged_stash disabled.",
+        )
         # check for token dispatcher overflow
         for mlp in self.moe_layers:
             if hasattr(mlp, 'token_dispatcher') and hasattr(
@@ -1168,6 +1244,8 @@ class PagedStashRunner:
                 mlp.token_dispatcher._comm_manager.moe_expert_rank_capacity_factor = None
                 mlp.token_dispatcher._comm_manager.over_budget.fill_(0)
         self.stash_manager.overflow.zero_()
+        if self.stash_manager.host_spill is not None:
+            self.stash_manager.host_spill.zero_()
         self.config.moe_paged_stash = False
 
         # Set grad to zero.
@@ -1176,7 +1254,7 @@ class PagedStashRunner:
         if self.optimizer is not None:
             self.optimizer.zero_grad()
 
-        #_handle_mxfp8_param_buffer_copy
+        # _handle_mxfp8_param_buffer_copy
         if self.copy_main_params:
             def _try_copy_main_params(opt):
                 if isinstance(opt, DistributedOptimizer) and hasattr(opt, 'shard_fp32_from_float16_groups'):
@@ -1193,11 +1271,13 @@ class PagedStashRunner:
 
         # Delete the CUDA graph
         if isinstance(self.forward_backward_func, FullCudaGraphWrapper):
-            self.forward_backward_func.reset_cuda_graph(stage='training' if is_training else 'validation')
+            self.forward_backward_func.reset_cuda_graph(
+                stage='training' if is_training else 'validation')
 
     def __call__(self, *args, **kwargs):
         """Run the paged stash"""
-        assert len(args) == 0, 'forward_backward_func does not accept positional args'
+        assert len(
+            args) == 0, 'forward_backward_func does not accept positional args'
         assert all(
             [
                 kwarg in kwargs
@@ -1220,13 +1300,22 @@ class PagedStashRunner:
         while True:
             assert num_tries < 2, f"PagedStashRunner: num_tries {num_tries} exceeded max attempts!!!"
             num_tries += 1
-            data_iterator, data_list = self.data_read(data_iterator, model, training, num_microbatches)
+            data_iterator, data_list = self.data_read(
+                data_iterator, model, training, num_microbatches)
             kwargs['data_iterator'] = data_list
             result = self.forward_backward_func(*args, **kwargs)
 
-            overflow_int = self.check_moe_overflow()
+            stash_overflow_ranks, overbudget_ranks, host_spill_ranks = self.check_moe_overflow()
             # if no overflow, set the expert_rank_capacity_factor to the original value
-            if overflow_int == 0:
+            if stash_overflow_ranks == 0 and overbudget_ranks == 0:
+                if host_spill_ranks > 0:
+                    log_single_rank(
+                        logger,
+                        logging.INFO,
+                        "Paged stash: spilled activations to pinned host "
+                        f"on {host_spill_ranks} rank(s) (CUDA stash full). "
+                        "Consider increasing stash_buffer_size_factor_cuda for potentially better performance.",
+                    )
                 for mlp in self.moe_layers:
                     if hasattr(mlp, 'token_dispatcher') and hasattr(
                         mlp.token_dispatcher._comm_manager, 'moe_expert_rank_capacity_factor'
@@ -1235,7 +1324,22 @@ class PagedStashRunner:
                 self.config.moe_paged_stash = saved_moe_paged_stash
                 break
 
-            # if overflow, set the expert_rank_capacity_factor to None
-            print(f"MBridge train(): PagedStashManager or Token Dispatcher overflow detected across ranks {overflow_int} config.moe_paged_stash: {self.config.moe_paged_stash}!!!")
+            # if overflow or overbudget, set the expert_rank_capacity_factor to None
+            if overbudget_ranks > 0:
+                log_single_rank(
+                    logger,
+                    logging.INFO,
+                    "Paged stash: token drop during MoE token dispatch (over budget) "
+                    f"on {overbudget_ranks} rank(s). "
+                    "Consider increasing moe_expert_rank_capacity_factor.",
+                )
+            if stash_overflow_ranks > 0:
+                log_single_rank(
+                    logger,
+                    logging.INFO,
+                    "Paged stash: stashing buffer overflow "
+                    f"on {stash_overflow_ranks} rank(s). "
+                    "Consider increasing stash_buffer_size_factor_cuda or stash_buffer_size_factor_cpu.",
+                )
             self.prepare_for_rerun(is_training=training)
         return result
