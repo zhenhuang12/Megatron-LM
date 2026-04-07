@@ -507,7 +507,7 @@ class PagedTensor:
         paged_stash_buffer.free_list_tail.copy_(new_free_list_tail)
 
 
-class PP_PreScheduleFunction(torch.autograd.Function):
+class PipelinePreScheduleFunction(torch.autograd.Function):
     """
     This function is used to update the pp schedule.
     """
@@ -537,7 +537,7 @@ class PP_PreScheduleFunction(torch.autograd.Function):
         return grad_output + (None, None)
 
 
-class PP_PostScheduleFunction(torch.autograd.Function):
+class PipelinePostScheduleFunction(torch.autograd.Function):
     """
     This function is used to update the pp schedule.
     """
@@ -669,6 +669,7 @@ class PagedStashManager:
 
     def get_schedule_layer(self, vp_stage, layer_no, microbatch_no):
         """Get the schedule layer."""
+        assert layer_no < 1000 and microbatch_no < 1000, "Schedule encoding overflow"
         return vp_stage * 1000000 + layer_no * 1000 + microbatch_no
 
     def add_paged_tensor_to_stash(self, paged_tensor):
@@ -681,11 +682,7 @@ class PagedStashManager:
     def remove_paged_tensor_from_stash(self):
         """Remove all paged tensors from the stash list."""
         if self.status == 'captured':
-            while len(self.paged_tensors_to_stash) > 0:
-                paged_tensor = self.paged_tensors_to_stash.pop(0)
-            assert (
-                len(self.paged_tensors_to_stash) == 0
-            ), f"paged_tensors_to_stash is not empty {self.paged_tensors_to_stash}"
+            self.paged_tensors_to_stash.clear()
         else:
             pass
 
@@ -739,10 +736,6 @@ class PagedStashManager:
         with torch.cuda.stream(self.unpack_stream):
             if self.status == 'captured':
                 self._unpack_stream_status = 'reloading'
-                count = 0
-                for item in self.paged_tensors_to_reload:
-                    if len(self.paged_tensors_to_reload[item]) > 0:
-                        count += 1
                 while len(self.paged_tensors_to_reload[pp_schedule_layer]) > 0:
                     paged_tensor = self.paged_tensors_to_reload[pp_schedule_layer].pop(
                         0)
@@ -762,8 +755,16 @@ class PagedStashManager:
     ):
         """Allocate stash buffers organized by [dtype][hidden_size]."""
         self.stash_buffers = {}
-        self.overflow = torch.zeros(1, dtype=torch.int64, device=self.device)
-        self.host_spill = torch.zeros(1, dtype=torch.int64, device=self.device)
+        if self.overflow is None:
+            self.overflow = torch.zeros(
+                1, dtype=torch.int64, device=self.device)
+        else:
+            self.overflow.zero_()
+        if self.host_spill is None:
+            self.host_spill = torch.zeros(
+                1, dtype=torch.int64, device=self.device)
+        else:
+            self.host_spill.zero_()
 
         cuda_factor = stash_buffer_size_factor_cuda
         cpu_factor = stash_buffer_size_factor_cpu
@@ -829,6 +830,21 @@ class PagedStashManager:
             msg += f' dtype={sb.dtype} ({dtype})'
             log_single_rank(logger, logging.INFO, msg)
 
+    def release_stash_buffers(self):
+        """Drop large stash CUDA/host page buffers after full-iteration CUDA graph teardown (fallback).
+
+        Shared ``overflow`` / ``host_spill`` scalars are retained (small). Reallocation of page
+        buffers happens on the next ``paged_stash_reset`` while status remains ``captured``.
+        """
+        if torch.cuda.is_available():
+            torch.cuda.synchronize()
+        self.stash_buffers = None
+        log_single_rank(
+            logger,
+            logging.INFO,
+            "Paged stash: released stash page buffers after fallback (reallocated on next stash reset).",
+        )
+
     def update_pp_schedule(self, vp_stage, layer_no=None, microbatch_no=None):
         """Update the pp schedule."""
         if self._pp_schedule is None:
@@ -875,7 +891,8 @@ class PagedStashManager:
         ):
             return tensor.detach()
 
-        assert isinstance(tensor, torch.Tensor), f"tensor is not a torch.Tensor {type(tensor)}"
+        assert isinstance(
+            tensor, torch.Tensor), f"tensor is not a torch.Tensor {type(tensor)}"
 
         original_shape = tensor.shape
         # columnwise_scale_inv = tensor.grouped_tensor_scale_inv
@@ -1015,11 +1032,6 @@ class PagedStashContext:
         )
 
     def __enter__(self):
-        from megatron.core.extensions.transformer_engine import cpu_offload
-
-        if cpu_offload is not None:
-            cpu_offload.CPUOffloadEnabled = True
-        # Call the underlying context manager's __enter__
         result = self.saved_tensors_context.__enter__()
 
         # Add more custom logic after entering if needed
@@ -1028,10 +1040,6 @@ class PagedStashContext:
     def __exit__(self, *args: Any):
         # Call the underlying context manager's __exit__
         result = self.saved_tensors_context.__exit__(*args)
-        from megatron.core.extensions.transformer_engine import cpu_offload
-
-        if cpu_offload is not None:
-            cpu_offload.CPUOffloadEnabled = False
         return result
 
 
@@ -1040,7 +1048,7 @@ def paged_stash_group_start(tensor):
     stash_manager = PagedStashManager.get_instance()
     if not stash_manager.enabled:
         return tensor
-    return PP_PreScheduleFunction.apply(tensor, stash_manager)
+    return PipelinePreScheduleFunction.apply(tensor, stash_manager)
 
 
 def get_paged_stash_context(
@@ -1065,12 +1073,11 @@ def get_paged_stash_context(
 
 def paged_stash_group_commit(tensor, name=None):
     """Mark the end of a layer group and prepare for stash/reload."""
-    rank = torch.distributed.get_rank()
     stash_manager = PagedStashManager.get_instance()
     stash_manager.device = tensor.device
     if not stash_manager.enabled:
         return tensor
-    return PP_PostScheduleFunction.apply(tensor, stash_manager)
+    return PipelinePostScheduleFunction.apply(tensor, stash_manager)
 
 
 def paged_stash_init_chunk_handler(vp_size, vp_stage):
@@ -1109,9 +1116,20 @@ def paged_stash_reset(enabled=True, config=None):
             stash_buffer_size_factor_cpu=cpu_factor,
         )
     elif stash_manager.status == 'captured':
-        pass
+        # Buffers may have been released after a PagedStashRunner fallback; reallocate using
+        # the same capture-derived maxima and current config factors.
+        if stash_manager.stash_buffers is None:
+            cuda_factor = config.stash_buffer_size_factor_cuda if config is not None else 1.10
+            cpu_factor = config.stash_buffer_size_factor_cpu if config is not None else 0.0
+            stash_manager.allocate_stash_buffers(
+                stash_buffer_size_factor_cuda=cuda_factor,
+                stash_buffer_size_factor_cpu=cpu_factor,
+            )
 
     if stash_manager.status == 'captured':
+        assert stash_manager.stash_buffers is not None, (
+            "Paged stash: captured state but stash_buffers is None after reset/allocation."
+        )
         for dtype in stash_manager.stash_buffers.keys():
             for hidden_size in stash_manager.stash_buffers[dtype].keys():
                 stash_manager.stash_buffers[dtype][hidden_size].reset()
@@ -1232,7 +1250,7 @@ class PagedStashRunner:
         """Prepare for rerun"""
         log_single_rank(
             logger,
-            logging.WARNING,
+            logging.INFO,
             "Paged stash: rerunning forward-backward without moe_expert_rank_capacity_factor padding "
             "and with moe_paged_stash disabled.",
         )
@@ -1242,8 +1260,9 @@ class PagedStashRunner:
                 mlp.token_dispatcher._comm_manager, 'moe_expert_rank_capacity_factor'
             ):
                 mlp.token_dispatcher._comm_manager.moe_expert_rank_capacity_factor = None
-                mlp.token_dispatcher._comm_manager.over_budget.fill_(0)
-        self.stash_manager.overflow.zero_()
+                mlp.token_dispatcher.reset_over_budget()
+        if self.stash_manager.overflow is not None:
+            self.stash_manager.overflow.zero_()
         if self.stash_manager.host_spill is not None:
             self.stash_manager.host_spill.zero_()
         self.config.moe_paged_stash = False
@@ -1269,10 +1288,20 @@ class PagedStashRunner:
                 else:
                     _try_copy_main_params(self.optimizer)
 
-        # Delete the CUDA graph
+        # Delete the CUDA graph before releasing stash tensors the captured graph may reference.
         if isinstance(self.forward_backward_func, FullCudaGraphWrapper):
             self.forward_backward_func.reset_cuda_graph(
                 stage='training' if is_training else 'validation')
+
+        # Only drop page buffers on training fallback. Validation uses forward_only=True, so
+        # paged_stash_reset disables the stash manager and eval forward never reads/writes the
+        # large page buffers—freeing them here saves almost nothing. If we released on eval,
+        # the next training step would realloc new buffer addresses while the training
+        # FullCudaGraphWrapper could still replay a graph recorded against the old pointers.
+        # Training fallback resets the training graph before this path, so release + realloc
+        # remains consistent with capture.
+        if is_training:
+            self.stash_manager.release_stash_buffers()
 
     def __call__(self, *args, **kwargs):
         """Run the paged stash"""
