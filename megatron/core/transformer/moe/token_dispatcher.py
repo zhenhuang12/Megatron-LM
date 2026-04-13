@@ -1109,10 +1109,12 @@ class _HybridEPManager(_DispatchManager):
             pad_multiple=self.pad_multiple,
         )
         # Release the used handle/num_permuted_tokens which could change in each iteration.
-        # For drop_and_pad mode, we don't need to reset the num_permuted_tokens and
-        # num_dispatched_tokens, because their values never change.
+        # For drop_and_pad mode or moe_expert_rank_capacity_factor mode, we don't need
+        # to reset the num_permuted_tokens because the value is static (depends only on
+        # fixed batch dimensions and config constants). Keeping it avoids breaking CUDA
+        # graph replay where setup_metadata() is skipped.
         self.handle = None
-        if not self.drop_and_pad:
+        if not self.drop_and_pad and self.moe_expert_rank_capacity_factor is None:
             self.num_permuted_tokens = None
         return hidden_states
 

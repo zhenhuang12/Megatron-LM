@@ -915,6 +915,18 @@ class TransformerConfig(ModelParallelConfig):
 
     moe_paged_stash_page_size: int = 64
     """Number of tokens per page for paged stash memory management."""
+    
+    moe_paged_stash_buffer_size_factor_cuda: float = 1.10
+    """Scale factor for paged stash CUDA buffer allocation.
+
+    Sign selects sizing: positive = avg-based, negative = actual-max. Magnitude is headroom
+    (e.g. 1.10 = 10%)."""
+
+    moe_paged_stash_buffer_size_factor_cpu: float = 0.0
+    """Scale factor for paged stash host buffer. 0 disables host buffer.
+
+    Same sign convention as moe_paged_stash_buffer_size_factor_cuda: positive = avg-based,
+    negative = actual-max; scale = abs(factor)."""
 
     stash_modules: Optional[list[str]] = None
     """The MoE submodules to stash activations for.
